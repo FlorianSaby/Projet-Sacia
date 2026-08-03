@@ -41,12 +41,9 @@ SLURM pour lancer `train.py` sur un cluster) complètent le pipeline.
 pip install h5py numpy tifffile pillow torch monai
 ```
 
-`convert_brut_to_hdf5.py` a aussi besoin de `zlib` (inclus dans la
-bibliothèque standard de Python).
-
-Le script `run.sh` est écrit pour un cluster SLURM utilisant des modules
+Le script `run.sh` est écrit pour le cluster Jean Zay utilisant des modules
 (`module load arch/h100 pytorch-gpu/py3/2.7.0`, partition `gpu_p6`, GPU
-H100) — typiquement le supercalculateur Jean Zay. Adaptez les lignes
+H100). Adaptez les lignes
 `#SBATCH` et le `module load` à votre propre cluster si besoin.
 
 ## Arborescence attendue
@@ -65,7 +62,7 @@ pairage automatique retire les mots comme `image`, `input`, `label`,
 ## Étape 1 — Conversion des données brutes en HDF5
 
 `convert_brut_to_hdf5.py` lit chaque image/volume et l'enregistre dans un
-fichier HDF5 avec un dataset `image` (compression gzip).
+fichier HDF5 avec un dataset `image`.
 
 Formats pris en charge : `.lsm`, `.tif`, `.tiff`, `.am` (AmiraMesh binaire,
 avec support de HxZip et HxByteRLE), `.npy`, `.png`, `.jpg`, `.jpeg`,
@@ -90,9 +87,6 @@ python convert_brut_to_hdf5.py
 Le script affiche, pour chaque dossier, le nombre de fichiers convertis,
 les erreurs éventuelles, et la plage (min/max) des dimensions rencontrées.
 
-> Note : dans le fichier fourni, seule la ligne `label` est active (celle
-> d'`input` est commentée). Décommentez-la si vous devez aussi convertir
-> vos images brutes.
 
 ## Étape 2 (optionnelle) — Vérifier les paires et les tailles
 
