@@ -101,16 +101,10 @@ python check_size_brut.py \
     --labels-dir brut/label_hdf5
 ```
 
-Options :
-- `--pairing {auto,sorted}` : `auto` (par défaut) associe par nom de
-  fichier normalisé ; `sorted` associe le n-ième fichier trié de chaque
-  dossier (à utiliser seulement si les deux dossiers ont le même nombre
-  de fichiers et le même ordre).
-
 ## Étape 3 — Split train / validation
 
 `split_hdf5_dataset.py` associe les images/labels HDF5, les répartit en
-train/val, et copie (ou déplace, ou symlink) le résultat dans une
+train/val, et copie le résultat dans une
 arborescence standardisée :
 
 ```
