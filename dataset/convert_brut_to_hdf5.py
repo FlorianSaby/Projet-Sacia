@@ -9,7 +9,7 @@ from PIL import Image
 
 
 DIRECTORIES = {
-    #Path("brut/input"): Path("brut/input_hdf5"),
+    Path("brut/input"): Path("brut/input_hdf5"),
     Path("brut/label"): Path("brut/label_hdf5"),
 }
 
