@@ -249,16 +249,3 @@ Options utiles :
 
 `split_hdf5_dataset.py` s'occupe de renommer automatiquement `image` en
 `label` dans les fichiers de labels lors du split.
-
-## Dépannage rapide
-
-- **"Certaines images n'ont pas de label correspondant"** (dans
-  `check_size_brut.py` / `split_hdf5_dataset.py`) : vérifiez les noms de
-  fichiers, ou essayez `--pairing sorted` si les deux dossiers ont
-  exactement le même nombre de fichiers dans le même ordre.
-- **"Les indices de classes ne sont pas contigus"** : reconvertissez vos
-  masques pour utiliser 0, 1, ..., C-1 (par exemple un masque binaire
-  0/255 doit devenir 0/1).
-- **Volume trop petit pour `PATCH_SIZE`** : réduisez `PATCH_SIZE` dans
-  `train.py` ou vérifiez la shape du volume concerné avec
-  `check_size_brut.py`.
