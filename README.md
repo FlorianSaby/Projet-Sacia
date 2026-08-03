@@ -1,4 +1,4 @@
-# Pipeline de segmentation 3D (microscopie) avec UNet MONAI
+# Pipeline de segmentation 3D (microscopie) avec UNet
 
 Pipeline complet pour entraîner et utiliser un modèle de segmentation 3D
 (UNet MONAI, PyTorch) à partir d'images de microscopie brutes (LSM, TIFF,
