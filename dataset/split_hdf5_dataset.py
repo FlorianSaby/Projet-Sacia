@@ -97,8 +97,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--val-ratio",
         type=float,
-        default=0.20,
-        help="Fraction assigned to validation (default: 0.20).",
+        default=0.15,
+        help="Fraction assigned to validation (default: 0.15).",
     )
     parser.add_argument(
         "--seed",
