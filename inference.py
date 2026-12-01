@@ -6,11 +6,13 @@ Le script accepte :
   - un dossier contenant plusieurs fichiers HDF5, parcouru récursivement.
 
 Les prédictions sont sauvegardées sous forme de piles TIFF 3D.
-L'inférence est effectuée directement par patches depuis le disque et les
-résultats sont écrits dans un TIFF mappé sur disque. Le volume complet et la
-carte de logits complète ne sont donc jamais chargés en RAM.
-Chaque patch est normalisé indépendamment, comme dans le dataloader utilisé
-pendant l'entraînement.
+L'inférence est effectuée directement par patches depuis le disque, avec
+fusion pondérée des logits sur les zones recouvrantes (overlap-add). Une
+mémoire tampon circulaire limitée à une profondeur de patch évite de charger
+la carte complète des logits ; si besoin, le tampon est stocké sur disque.
+Sans --save-confidence, la somme des poids est éliminée car elle n'affecte
+pas l'argmax. Prélecture asynchrone HDF5 avec mémoire contiguë optionnelle.
+Chaque patch est normalisé indépendamment, comme à l'entraînement.
 
 Exemples
 --------
@@ -25,7 +27,7 @@ Un dossier complet :
         --checkpoint outputs/best_model.pt \
         --input dataset/data/test/images \
         --output-dir predictions \
-        --patch-batch-size 2
+        --patch-batch-size 64
 
 Désactiver torch.compile pour diagnostiquer un problème :
     python inference.py ... --no-compile
@@ -37,6 +39,8 @@ import argparse
 import math
 import os
 import time
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,37 +129,31 @@ def positive_triplet(values: Sequence[int], name: str) -> tuple[int, int, int]:
     return result  # type: ignore[return-value]
 
 
-def make_axis_tile(
+def axis_windows(
     dimension: int,
     patch_size: int,
-    output_start: int,
-    output_stop: int,
-) -> tuple[slice, slice, tuple[int, int]]:
-    """Calcule lecture, crop de prédiction et padding pour un axe."""
-    output_length = output_stop - output_start
+    overlap: float,
+) -> list[tuple[slice, slice, slice, tuple[int, int]]]:
+    """Fenêtres (lecture, écriture, crop valide, padding) d'un axe.
 
-    if dimension >= patch_size:
-        desired_start = output_start - (patch_size - output_length) // 2
-        read_start = min(max(desired_start, 0), dimension - patch_size)
-        read_stop = read_start + patch_size
-        crop_start = output_start - read_start
-        crop_stop = crop_start + output_length
-        return (
-            slice(read_start, read_stop),
-            slice(crop_start, crop_stop),
-            (0, 0),
-        )
+    Les fenêtres *se chevauchent réellement* : à la différence de la stratégie
+    core-only, chaque voxel peut recevoir plusieurs prédictions à fusionner.
+    """
+    if dimension <= patch_size:
+        padding = patch_size - dimension
+        before = padding // 2
+        after = padding - before
+        return [(slice(0, dimension), slice(0, dimension),
+                 slice(before, before + dimension), (before, after))]
 
-    total_padding = patch_size - dimension
-    pad_before = total_padding // 2
-    pad_after = total_padding - pad_before
-    crop_start = pad_before + output_start
-    crop_stop = pad_before + output_stop
-    return (
-        slice(0, dimension),
-        slice(crop_start, crop_stop),
-        (pad_before, pad_after),
-    )
+    stride = max(1, int(round(patch_size * (1.0 - overlap))))
+    last_start = dimension - patch_size
+    starts = list(range(0, last_start + 1, stride))
+    if starts[-1] != last_start:
+        starts.append(last_start)
+    return [(slice(start, start + patch_size),
+             slice(start, start + patch_size),
+             slice(0, patch_size), (0, 0)) for start in starts]
 
 
 def iter_tiles(
@@ -163,67 +161,19 @@ def iter_tiles(
     patch_size: tuple[int, int, int],
     overlap: float,
 ) -> Iterator[TileSpec]:
-    """Produit des tuiles couvrant exactement le volume.
-
-    La partie centrale de chaque prédiction est écrite une seule fois. Les
-    marges du patch fournissent du contexte au réseau sans nécessiter une
-    carte d'accumulation de logits de la taille du volume complet.
-    """
-    core_size = tuple(
-        max(1, min(patch, int(round(patch * (1.0 - overlap)))))
-        for patch in patch_size
+    """Itère par couches Z, puis Y, puis X pour permettre la fusion en streaming."""
+    d_windows, h_windows, w_windows = (
+        axis_windows(dim, size, overlap)
+        for dim, size in zip(volume_shape, patch_size)
     )
-
-    write_step = tuple(
-        dimension if dimension <= patch else core
-        for dimension, patch, core in zip(volume_shape, patch_size, core_size)
-    )
-    starts_per_axis = [
-        range(0, dimension, step)
-        for dimension, step in zip(volume_shape, write_step)
-    ]
-
-    for start_d in starts_per_axis[0]:
-        stop_d = min(start_d + write_step[0], volume_shape[0])
-        for start_h in starts_per_axis[1]:
-            stop_h = min(start_h + write_step[1], volume_shape[1])
-            for start_w in starts_per_axis[2]:
-                stop_w = min(start_w + write_step[2], volume_shape[2])
-
-                output_bounds = (
-                    (start_d, stop_d),
-                    (start_h, stop_h),
-                    (start_w, stop_w),
-                )
-
-                read_slices: list[slice] = []
-                crop_slices: list[slice] = []
-                pad_width: list[tuple[int, int]] = []
-
-                for dimension, patch, (output_start, output_stop) in zip(
-                    volume_shape,
-                    patch_size,
-                    output_bounds,
-                ):
-                    read_slice, crop_slice, axis_padding = make_axis_tile(
-                        dimension=dimension,
-                        patch_size=patch,
-                        output_start=output_start,
-                        output_stop=output_stop,
-                    )
-                    read_slices.append(read_slice)
-                    crop_slices.append(crop_slice)
-                    pad_width.append(axis_padding)
-
+    for d in d_windows:
+        for h in h_windows:
+            for w in w_windows:
                 yield TileSpec(
-                    read_slices=tuple(read_slices),  # type: ignore[arg-type]
-                    write_slices=(
-                        slice(start_d, stop_d),
-                        slice(start_h, stop_h),
-                        slice(start_w, stop_w),
-                    ),
-                    crop_slices=tuple(crop_slices),  # type: ignore[arg-type]
-                    pad_width=tuple(pad_width),  # type: ignore[arg-type]
+                    read_slices=(d[0], h[0], w[0]),
+                    write_slices=(d[1], h[1], w[1]),
+                    crop_slices=(d[2], h[2], w[2]),
+                    pad_width=(d[3], h[3], w[3]),
                 )
 
 
@@ -232,15 +182,162 @@ def count_tiles(
     patch_size: tuple[int, int, int],
     overlap: float,
 ) -> int:
-    core_size = tuple(
-        max(1, min(patch, int(round(patch * (1.0 - overlap)))))
-        for patch in patch_size
-    )
     return math.prod(
-        1 if dimension <= patch else math.ceil(dimension / core)
-        for dimension, patch, core in zip(volume_shape, patch_size, core_size)
+        len(axis_windows(dimension, patch, overlap))
+        for dimension, patch in zip(volume_shape, patch_size)
     )
 
+
+def make_blend_kernel(
+    patch_size: tuple[int, int, int],
+    mode: str,
+    sigma_scale: float,
+) -> np.ndarray:
+    """Pondération symétrique 3D ; jamais nulle même en bord de volume."""
+    if mode == "constant":
+        return np.ones(patch_size, dtype=np.float32)
+
+    axes: list[np.ndarray] = []
+    for size in patch_size:
+        coordinates = np.arange(size, dtype=np.float32) - (size - 1) / 2
+        sigma = max(sigma_scale * size, 1e-6)
+        axes.append(np.exp(-0.5 * (coordinates / sigma) ** 2))
+    kernel = axes[0][:, None, None] * axes[1][None, :, None] * axes[2][None, None, :]
+    # Evite les poids quasi-nuls aux limites globales de l'image.
+    return np.maximum(kernel, 1e-3).astype(np.float32, copy=False)
+
+
+def ring_segments(global_start: int, length: int, capacity: int) -> Iterator[tuple[slice, slice]]:
+    """Convertit un segment Z global en 1 ou 2 segments du tampon circulaire."""
+    offset = 0
+    while offset < length:
+        first = (global_start + offset) % capacity
+        segment_length = min(capacity - first, length - offset)
+        yield slice(first, first + segment_length), slice(offset, offset + segment_length)
+        offset += segment_length
+
+
+def allocate_blend_buffers(
+    shape: tuple[int, int, int],
+    channels: int,
+    depth_capacity: int,
+    memory_limit_mb: int,
+    scratch_dir: Path,
+    save_confidence: bool,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Réserve uniquement les scores nécessaires pour l'argmax.
+
+    Sans carte de confiance, la somme des poids ne sert à rien pour l'argmax :
+    diviser chaque classe par un même dénominateur positif ne change pas
+    la classe gagnante. Pour le binaire, on ne stocke qu'un logit différentiel.
+    """
+    _, height, width = shape
+    score_shape = (channels, depth_capacity, height, width)
+    weight_shape = (depth_capacity, height, width)
+    nbytes = math.prod(score_shape) * 4
+    if save_confidence:
+        nbytes += math.prod(weight_shape) * 4
+    print(f"  tampon fusion  : {nbytes / 1024**2:.1f} Mio ", end="")
+
+    if nbytes <= memory_limit_mb * 1024**2:
+        scores = np.zeros(score_shape, dtype=np.float32)
+        weights = np.zeros(weight_shape, dtype=np.float32) if save_confidence else None
+        print("(RAM)")
+        return scores, weights, False
+
+    print("(disque temporaire / memmap)")
+    scores = np.memmap(
+        scratch_dir / "scores.raw", mode="w+", dtype=np.float32, shape=score_shape
+    )
+    scores[:] = 0
+    weights = None
+    if save_confidence:
+        weights = np.memmap(
+            scratch_dir / "weights.raw", mode="w+", dtype=np.float32,
+            shape=weight_shape,
+        )
+        weights[:] = 0
+    return scores, weights, True
+
+def add_weighted_logits(
+    scores_sum: np.ndarray,
+    weights_sum: np.ndarray | None,
+    tile: TileSpec,
+    logits: np.ndarray,
+    kernel: np.ndarray,
+) -> None:
+    """Accumule les logits pondérés en RAM ou memmap, en tranches Z."""
+    valid_logits = logits[(slice(None),) + tile.crop_slices]
+    valid_weights = kernel[tile.crop_slices]
+    z, y, x = tile.write_slices
+    capacity = scores_sum.shape[1]
+    for ring_z, local_z in ring_segments(z.start, z.stop - z.start, capacity):
+        local_weights = valid_weights[local_z]
+        # Ce lot de logits CPU ne sera plus réutilisé : pondération en place.
+        # Évite une grande allocation intermédiaire (C x D x H x W).
+        block = valid_logits[:, local_z]
+        np.multiply(block, local_weights[None], out=block)
+        scores_sum[:, ring_z, y, x] += block
+        if weights_sum is not None:
+            weights_sum[ring_z, y, x] += local_weights
+
+def finalize_depth_interval(
+    scores_sum: np.ndarray,
+    weights_sum: np.ndarray | None,
+    start: int,
+    stop: int,
+    class_values: np.ndarray,
+    prediction_memmap: np.memmap,
+    confidence_memmap: np.memmap | None,
+    chunk_size: int = 128,
+) -> None:
+    """Convertit en labels le Z terminé, puis remet les cases du ring à zéro.
+
+    Sans confiance : aucune division, aucune carte de poids, aucun softmax.
+    Avec confiance : moyenne des logits avant softmax, comme l'original.
+    """
+    height, width = prediction_memmap.shape[1:]
+    capacity = scores_sum.shape[1]
+    is_binary = len(class_values) == 2
+    for ring_z, local_z in ring_segments(start, stop - start, capacity):
+        global_z = slice(start + local_z.start, start + local_z.stop)
+        for y0 in range(0, height, chunk_size):
+            y = slice(y0, min(height, y0 + chunk_size))
+            for x0 in range(0, width, chunk_size):
+                x = slice(x0, min(width, x0 + chunk_size))
+                scores = scores_sum[:, ring_z, y, x]
+
+                if confidence_memmap is None:
+                    if is_binary:
+                        class_index = (scores[0] > 0).astype(np.uint8)
+                    else:
+                        class_index = np.argmax(scores, axis=0)
+                else:
+                    if weights_sum is None:
+                        raise RuntimeError("Tampon de poids absent pour la confiance.")
+                    weights = weights_sum[ring_z, y, x]
+                    if np.any(weights <= 0):
+                        raise RuntimeError(f"Voxels sans prédiction : {global_z}, {y}, {x}")
+                    # Une seule copie des scores, réutilisée pendant le softmax.
+                    avg_logits = np.array(scores, copy=True)
+                    avg_logits /= weights[None]
+                    if is_binary:
+                        difference = avg_logits[0]
+                        class_index = (difference > 0).astype(np.uint8)
+                        confidence = 1 / (1 + np.exp(-np.abs(difference)))
+                    else:
+                        class_index = np.argmax(avg_logits, axis=0)
+                        avg_logits -= np.max(avg_logits, axis=0, keepdims=True)
+                        np.exp(avg_logits, out=avg_logits)
+                        confidence = 1.0 / np.sum(avg_logits, axis=0)
+                    confidence_memmap[global_z, y, x] = confidence.astype(np.float16)
+
+                prediction_memmap[global_z, y, x] = class_values[class_index]
+                # Remise à zéro seulement après que toutes les fenêtres voisines
+                # en Z ont contribué (appel déclenché à la transition des Z).
+                scores[:] = 0
+                if weights_sum is not None:
+                    weights_sum[ring_z, y, x] = 0
 
 # ---------------------------------------------------------------------------
 # Checkpoint et compilation.
@@ -490,74 +587,139 @@ def autocast_context(
     return nullcontext()
 
 
-def read_tile(
+def iter_tile_batches(
+    volume_shape: tuple[int, int, int],
+    patch_size: tuple[int, int, int],
+    overlap: float,
+    batch_size: int,
+) -> Iterator[tuple[int, list[TileSpec]]]:
+    """Lots à Z constant afin de finaliser les anciens Z sans risque."""
+    depths, heights, widths = (
+        axis_windows(dim, patch, overlap)
+        for dim, patch in zip(volume_shape, patch_size)
+    )
+    for depth in depths:
+        pending: list[TileSpec] = []
+        for height in heights:
+            for width in widths:
+                pending.append(TileSpec(
+                    read_slices=(depth[0], height[0], width[0]),
+                    write_slices=(depth[1], height[1], width[1]),
+                    crop_slices=(depth[2], height[2], width[2]),
+                    pad_width=(depth[3], height[3], width[3]),
+                ))
+                if len(pending) == batch_size:
+                    yield depth[1].start, pending
+                    pending = []
+        if pending:
+            yield depth[1].start, pending
+
+
+def read_patch_batch(
     image_dataset: h5py.Dataset,
-    tile: TileSpec,
-    expected_patch_size: tuple[int, int, int],
-) -> Tensor:
-    array = np.asarray(image_dataset[tile.read_slices], dtype=np.float32)
+    tiles: list[TileSpec],
+    patch_size: tuple[int, int, int],
+    batch_size: int,
+    pin_memory: bool,
+    check_finite: bool,
+) -> torch.Tensor:
+    """HDF5 -> un batch contigu directement (sans stack ni copies de patches).
 
-    if not np.all(np.isfinite(array)):
-        raise ValueError("Le patch contient des valeurs NaN ou infinies.")
-
-    if any(before or after for before, after in tile.pad_width):
-        array = np.pad(array, tile.pad_width, mode="edge")
-
-    if tuple(array.shape) != expected_patch_size:
-        raise RuntimeError(
-            f"Patch de forme {tuple(array.shape)}, attendu {expected_patch_size}."
+    read_direct effectue aussi la conversion éventuelle uint16 -> float32 dans
+    HDF5. Le tableau numpy partage le stockage du Tensor, épinglé si demandé.
+    """
+    result = torch.empty(
+        (batch_size, 1, *patch_size), dtype=torch.float32,
+        pin_memory=pin_memory,
+    )
+    destination = result.numpy()
+    for index, tile in enumerate(tiles):
+        target = destination[index, 0]
+        needs_padding = any(a or b for a, b in tile.pad_width)
+        if needs_padding:
+            target.fill(0)
+        dest_slices = tuple(
+            slice(before, before + (region.stop - region.start))
+            for (before, _), region in zip(tile.pad_width, tile.read_slices)
         )
+        image_dataset.read_direct(
+            target, source_sel=tile.read_slices, dest_sel=dest_slices
+        )
+        if check_finite and not np.isfinite(target).all():
+            raise ValueError(f"NaN ou infini dans le patch {tile.read_slices}")
+    if len(tiles) < batch_size:
+        # Taille GPU stable pour torch.compile (dernier patch dupliqué).
+        for index in range(len(tiles), batch_size):
+            destination[index] = destination[len(tiles) - 1]
+    return result
 
-    # (D, H, W) -> (C=1, D, H, W)
-    return torch.from_numpy(np.ascontiguousarray(array)).unsqueeze(0)
+
+def iter_loaded_batches(
+    image_dataset: h5py.Dataset,
+    volume_shape: tuple[int, int, int],
+    patch_size: tuple[int, int, int],
+    overlap: float,
+    batch_size: int,
+    prefetch: bool,
+    pin_memory: bool,
+    check_finite: bool,
+) -> Iterator[tuple[int, list[TileSpec], torch.Tensor]]:
+    """Une lecture HDF5 en avance pendant l'inférence / fusion du lot courant."""
+    batches = iter(iter_tile_batches(volume_shape, patch_size, overlap, batch_size))
+
+    def load(entry: tuple[int, list[TileSpec]]):
+        depth, tiles = entry
+        try:
+            data = read_patch_batch(
+                image_dataset, tiles, patch_size, batch_size, pin_memory, check_finite
+            )
+        except Exception as error:
+            raise RuntimeError(
+                f"Erreur HDF5 pendant la lecture des patches Z={depth}"
+            ) from error
+        return depth, tiles, data
+
+    if not prefetch:
+        for entry in batches:
+            yield load(entry)
+        return
+
+    # Un seul worker est intentionnel : h5py sérialise les accès à HDF5.
+    # Une seule tâche future est lancée à l'avance (RAM bornée à deux lots).
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hdf5-reader") as pool:
+        entry = next(batches, None)
+        if entry is None:
+            return
+        future = pool.submit(load, entry)
+        while future is not None:
+            current = future.result()
+            entry = next(batches, None)
+            future = pool.submit(load, entry) if entry is not None else None
+            yield current
 
 
 def run_model_batch(
     model: nn.Module,
-    patches: list[Tensor],
-    batch_size: int,
+    images_cpu: Tensor,
+    actual_batch_size: int,
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
-    class_values_tensor: Tensor,
-    save_confidence: bool,
-) -> tuple[np.ndarray, np.ndarray | None]:
-    real_batch_size = len(patches)
-    if real_batch_size == 0:
-        raise ValueError("Le batch de patches est vide.")
-
-    # Garde une forme de batch constante pour éviter une recompilation du dernier
-    # batch lorsque torch.compile est activé.
-    while len(patches) < batch_size:
-        patches.append(patches[-1])
-
-    images = torch.stack(patches, dim=0).to(
-        device=device,
-        dtype=torch.float32,
-        non_blocking=True,
-    )
-
+    num_classes: int,
+) -> np.ndarray:
+    """Une seule copie vers le GPU et retour du strict nécessaire en float32."""
+    images = images_cpu.to(device=device, non_blocking=(device.type == "cuda"))
     with torch.inference_mode(), autocast_context(
-        device=device,
-        enabled=amp_enabled,
-        dtype=amp_dtype,
+        device=device, enabled=amp_enabled, dtype=amp_dtype,
     ):
         logits = model(images)
-        class_indices = logits.argmax(dim=1)
-        predictions = class_values_tensor[class_indices]
-
-        confidence: Tensor | None = None
-        if save_confidence:
-            confidence = logits.softmax(dim=1).amax(dim=1)
-
-    predictions_np = predictions[:real_batch_size].to("cpu").numpy()
-    confidence_np = (
-        None
-        if confidence is None
-        else confidence[:real_batch_size].float().to("cpu").numpy()
-    )
-    return predictions_np, confidence_np
-
+        if num_classes == 2:
+            # Soustraction APRÈS conversion en float32 pour éviter l'arrondi
+            # supplémentaire de la soustraction BF16/FP16.
+            logits = logits[:, 1:2].float() - logits[:, 0:1].float()
+        else:
+            logits = logits.float()
+    return logits[:actual_batch_size].cpu().numpy()
 
 def warm_up_model(
     model: nn.Module,
@@ -590,6 +752,29 @@ def warm_up_model(
     return time.perf_counter() - start
 
 
+def prediction_is_complete(
+    output_path: Path,
+    *,
+    save_confidence: bool,
+    overwrite: bool,
+) -> bool:
+    """Permet la reprise fichier par fichier, sans considérer les .partial.
+
+    Les fichiers définitifs sont publiés uniquement après un flush et un
+    renommage atomique à la fin du traitement. Une sortie absente ou vide
+    doit être recalculée. Si demandée, la confiance doit aussi être présente.
+    """
+    if overwrite or not output_path.is_file() or output_path.stat().st_size == 0:
+        return False
+    if save_confidence:
+        confidence_path = output_path.with_name(
+            f"{output_path.stem}_confidence{output_path.suffix}"
+        )
+        if not confidence_path.is_file() or confidence_path.stat().st_size == 0:
+            return False
+    return True
+
+
 def predict_file(
     source_path: Path,
     output_path: Path,
@@ -603,19 +788,25 @@ def predict_file(
     save_confidence: bool,
     overwrite: bool,
     checkpoint_path: Path,
+    blend_mode: str,
+    sigma_scale: float,
+    blend_memory_mb: int,
+    prefetch: bool = True,
+    pin_memory: bool = True,
+    check_finite: bool = True,
+    hdf5_cache_mb: int = 32,
+    scratch_dir: Path | None = None,
 ) -> None:
     if output_path.resolve() == source_path.resolve():
-        raise ValueError(
-            "Le chemin de sortie est identique au fichier source. "
-            "Choisis un autre --output-dir."
-        )
+        raise ValueError("La sortie doit être distincte du fichier source.")
 
     confidence_path = output_path.with_name(
         f"{output_path.stem}_confidence{output_path.suffix}"
     )
-
-    if output_path.exists() and not overwrite:
-        print(f"Ignoré, sortie déjà présente : {output_path}")
+    if prediction_is_complete(
+        output_path, save_confidence=save_confidence, overwrite=overwrite
+    ):
+        print(f"Ignoré (prédiction déjà terminée) : {output_path}")
         return
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -625,54 +816,40 @@ def predict_file(
     temporary_confidence_path = confidence_path.with_name(
         f"{confidence_path.stem}.partial{confidence_path.suffix}"
     )
-
     for path in (temporary_path, temporary_confidence_path):
         if path.exists():
             path.unlink()
 
-    class_values_tensor = torch.tensor(
-        loaded_model.class_values,
-        dtype=torch.long,
-        device=device,
-    )
     prediction_dtype = output_dtype_for_classes(loaded_model.class_values)
-
+    class_values_np = np.asarray(loaded_model.class_values, dtype=prediction_dtype)
     prediction_memmap: np.memmap[Any, Any] | None = None
     confidence_memmap: np.memmap[Any, Any] | None = None
     start_time = time.perf_counter()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     try:
-        with h5py.File(source_path, "r") as source_h5:
+        with h5py.File(source_path, "r", rdcc_nbytes=hdf5_cache_mb * 1024**2) as source_h5:
             image_dataset = find_image_dataset(
-                source_h5,
-                file_path=source_path,
-                requested_key=dataset_key,
+                source_h5, file_path=source_path, requested_key=dataset_key
             )
-
             if image_dataset.ndim != 3:
                 raise ValueError(
-                    "Le volume doit être 3D avec la forme (D, H, W), reçu "
-                    f"{tuple(image_dataset.shape)} dans {source_path}."
+                    f"Volume attendu en (D,H,W), reçu {tuple(image_dataset.shape)}"
                 )
-
             volume_shape = tuple(int(value) for value in image_dataset.shape)
             if any(value <= 0 for value in volume_shape):
                 raise ValueError(f"Volume vide ou invalide : {volume_shape}")
-
-            total_tiles = count_tiles(
-                volume_shape=volume_shape,
-                patch_size=loaded_model.patch_size,
-                overlap=overlap,
-            )
-
+            total_tiles = count_tiles(volume_shape, loaded_model.patch_size, overlap)
             print(
                 f"\n{source_path}\n"
-                f"  forme        : {volume_shape}\n"
-                f"  patches      : {total_tiles}\n"
-                f"  sortie       : {output_path}"
+                f"  forme         : {volume_shape}\n"
+                f"  patches       : {total_tiles}\n"
+                f"  HDF5 chunks   : {image_dataset.chunks}\n"
+                f"  sortie        : {output_path}"
             )
             if save_confidence:
-                print(f"  confiance    : {confidence_path}")
+                print(f"  confiance     : {confidence_path}")
 
             common_metadata: dict[str, Any] = {
                 "source_file": str(source_path.resolve()),
@@ -681,116 +858,112 @@ def predict_file(
                 "model": "MONAI UNet 3D",
                 "patch_size": list(loaded_model.patch_size),
                 "overlap": float(overlap),
+                "blend_mode": blend_mode,
+                "sigma_scale": sigma_scale,
                 "class_values": list(loaded_model.class_values),
                 "torch_compile": bool(loaded_model.compiled),
             }
-
             prediction_memmap = create_tiff_memmap(
-                temporary_path,
-                shape=volume_shape,
-                dtype=prediction_dtype,
-                metadata={**common_metadata, "content": "prediction"},
+                temporary_path, volume_shape, prediction_dtype,
+                {**common_metadata, "content": "prediction"},
             )
-
             if save_confidence:
                 confidence_memmap = create_tiff_memmap(
-                    temporary_confidence_path,
-                    shape=volume_shape,
-                    dtype=np.dtype(np.float16),
-                    metadata={**common_metadata, "content": "confidence"},
+                    temporary_confidence_path, volume_shape, np.dtype(np.float16),
+                    {**common_metadata, "content": "confidence"},
                 )
 
-            pending_patches: list[Tensor] = []
-            pending_tiles: list[TileSpec] = []
-            processed_tiles = 0
-
-            def flush_pending() -> None:
-                nonlocal processed_tiles
-                if not pending_patches:
-                    return
-
-                predictions, confidences = run_model_batch(
-                    model=loaded_model.model,
-                    patches=list(pending_patches),
+            kernel = make_blend_kernel(
+                loaded_model.patch_size, blend_mode, sigma_scale
+            )
+            depth_capacity = min(volume_shape[0], loaded_model.patch_size[0])
+            accumulator_channels = (
+                1 if loaded_model.num_classes == 2 else loaded_model.num_classes
+            )
+            tmp_root = scratch_dir if scratch_dir is not None else output_path.parent
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix=f".{output_path.stem}.blend-", dir=tmp_root
+            ) as scratch:
+                scores_sum, weights_sum, on_disk = allocate_blend_buffers(
+                    volume_shape, accumulator_channels, depth_capacity,
+                    blend_memory_mb, Path(scratch), save_confidence,
+                )
+                if on_disk:
+                    print(f"  scratch        : {scratch}")
+                processed_tiles = 0
+                current_depth_start: int | None = None
+                next_progress = max(1, total_tiles // 20)
+                for depth_start, tiles, images_cpu in iter_loaded_batches(
+                    image_dataset=image_dataset,
+                    volume_shape=volume_shape,
+                    patch_size=loaded_model.patch_size,
+                    overlap=overlap,
                     batch_size=patch_batch_size,
-                    device=device,
-                    amp_enabled=amp_enabled,
-                    amp_dtype=amp_dtype,
-                    class_values_tensor=class_values_tensor,
-                    save_confidence=save_confidence,
-                )
-
-                for index, tile in enumerate(pending_tiles):
-                    prediction_core = predictions[index][tile.crop_slices]
-                    prediction_memmap[tile.write_slices] = prediction_core
-
-                    if confidence_memmap is not None and confidences is not None:
-                        confidence_core = confidences[index][tile.crop_slices]
-                        confidence_memmap[tile.write_slices] = confidence_core.astype(
-                            np.float16,
-                            copy=False,
-                        )
-
-                processed_tiles += len(pending_tiles)
-                pending_patches.clear()
-                pending_tiles.clear()
-
-                if (
-                    processed_tiles == total_tiles
-                    or processed_tiles % max(1, total_tiles // 20) == 0
+                    prefetch=prefetch,
+                    pin_memory=pin_memory and device.type == "cuda",
+                    check_finite=check_finite,
                 ):
-                    percentage = 100.0 * processed_tiles / total_tiles
-                    print(
-                        f"  progression  : {processed_tiles}/{total_tiles} "
-                        f"({percentage:5.1f}%)",
-                        flush=True,
+                    if current_depth_start is not None and depth_start != current_depth_start:
+                        finalize_depth_interval(
+                            scores_sum, weights_sum, current_depth_start, depth_start,
+                            class_values_np, prediction_memmap, confidence_memmap,
+                        )
+                    current_depth_start = depth_start
+                    logits_batch = run_model_batch(
+                        model=loaded_model.model,
+                        images_cpu=images_cpu,
+                        actual_batch_size=len(tiles),
+                        device=device,
+                        amp_enabled=amp_enabled,
+                        amp_dtype=amp_dtype,
+                        num_classes=loaded_model.num_classes,
                     )
+                    for index, tile in enumerate(tiles):
+                        add_weighted_logits(
+                            scores_sum, weights_sum, tile, logits_batch[index], kernel,
+                        )
+                    processed_tiles += len(tiles)
+                    if processed_tiles >= next_progress or processed_tiles == total_tiles:
+                        print(
+                            f"  progression   : {processed_tiles}/{total_tiles} "
+                            f"({100.0 * processed_tiles / total_tiles:.1f}%)",
+                            flush=True,
+                        )
+                        next_progress = processed_tiles + max(1, total_tiles // 20)
 
-            for tile in iter_tiles(
-                volume_shape=volume_shape,
-                patch_size=loaded_model.patch_size,
-                overlap=overlap,
-            ):
-                try:
-                    patch = read_tile(
-                        image_dataset=image_dataset,
-                        tile=tile,
-                        expected_patch_size=loaded_model.patch_size,
+                if current_depth_start is not None:
+                    finalize_depth_interval(
+                        scores_sum, weights_sum, current_depth_start, volume_shape[0],
+                        class_values_np, prediction_memmap, confidence_memmap,
                     )
-                except Exception as error:
-                    raise RuntimeError(
-                        f"Erreur pendant la lecture d'un patch de {source_path}."
-                    ) from error
+                if isinstance(scores_sum, np.memmap):
+                    scores_sum.flush()
+                if isinstance(weights_sum, np.memmap):
+                    weights_sum.flush()
+                del scores_sum, weights_sum
 
-                pending_patches.append(patch)
-                pending_tiles.append(tile)
-
-                if len(pending_patches) == patch_batch_size:
-                    flush_pending()
-
-            flush_pending()
             prediction_memmap.flush()
             if confidence_memmap is not None:
                 confidence_memmap.flush()
 
-        # Ferme explicitement les fichiers mappés avant leur renommage.
         del prediction_memmap
         prediction_memmap = None
         if confidence_memmap is not None:
             del confidence_memmap
             confidence_memmap = None
 
-        # La prédiction principale est renommée en dernier : sa présence indique
-        # que toutes les sorties demandées ont été correctement finalisées.
         if save_confidence:
             os.replace(temporary_confidence_path, confidence_path)
         elif overwrite and confidence_path.exists():
             confidence_path.unlink()
-
         os.replace(temporary_path, output_path)
         elapsed = time.perf_counter() - start_time
-        print(f"  terminé      : {elapsed:.2f} s")
-
+        print(f"  terminé       : {elapsed:.2f} s ({total_tiles / max(elapsed, 1e-9):.2f} patches/s)")
+        if device.type == "cuda":
+            allocated_gb = torch.cuda.max_memory_allocated(device) / 1024**3
+            reserved_gb = torch.cuda.max_memory_reserved(device) / 1024**3
+            print(f"  pic GPU       : {allocated_gb:.2f} Gio alloués, {reserved_gb:.2f} Gio réservés")
     except Exception:
         if prediction_memmap is not None:
             try:
@@ -804,12 +977,10 @@ def predict_file(
             except Exception:
                 pass
             del confidence_memmap
-
         for path in (temporary_path, temporary_confidence_path):
             if path.exists():
                 path.unlink()
         raise
-
 
 # ---------------------------------------------------------------------------
 # Interface en ligne de commande.
@@ -858,16 +1029,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--overlap",
         type=float,
-        default=0.25,
-        help=(
-            "Fraction du patch conservée comme contexte autour de la zone écrite "
-            "(défaut : 0.25)."
-        ),
+        default=0.5,
+        help="Fraction de recouvrement réel des fenêtres sur chaque axe (défaut : 0.5).",
+    )
+    parser.add_argument(
+        "--blend-mode",
+        choices=("gaussian", "constant"),
+        default="gaussian",
+        help="Fusion des logits : gaussienne (conseillé) ou moyenne uniforme.",
+    )
+    parser.add_argument(
+        "--sigma-scale",
+        type=float,
+        default=0.125,
+        help="Écart-type gaussien relatif à la taille du patch (défaut : 0.125).",
+    )
+    parser.add_argument(
+        "--blend-memory-mb",
+        type=int,
+        default=1024,
+        help="RAM maximum du tampon de fusion en Mio (défaut : 1024).",
     )
     parser.add_argument(
         "--patch-batch-size",
         type=int,
-        default=1,
+        default=64,
         help="Nombre de patches inférés simultanément sur le GPU.",
     )
     parser.add_argument(
@@ -897,8 +1083,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--compile-mode",
         choices=("default", "reduce-overhead", "max-autotune"),
-        default="reduce-overhead",
-        help="Mode transmis à torch.compile.",
+        default="default",
+        help="Mode torch.compile (default limite généralement la mémoire CUDA Graphs).",
     )
     parser.add_argument(
         "--strict-compile",
@@ -923,9 +1109,33 @@ def parse_args() -> argparse.Namespace:
         help="Ajoute un TIFF séparé *_confidence.tif en float16.",
     )
     parser.add_argument(
+        "--cudnn-benchmark", action="store_true",
+        help="Cherche les meilleurs kernels cuDNN (peut augmenter le warm-up/VRAM).",
+    )
+    parser.add_argument(
+        "--prefetch", action=argparse.BooleanOptionalAction, default=True,
+        help="Prélecture HDF5 d'un batch en parallèle du calcul GPU (défaut : oui).",
+    )
+    parser.add_argument(
+        "--pin-memory", action=argparse.BooleanOptionalAction, default=True,
+        help="Lecture HDF5 dans une mémoire épinglée CUDA (défaut : oui).",
+    )
+    parser.add_argument(
+        "--check-finite", action=argparse.BooleanOptionalAction, default=True,
+        help="Vérification des NaN et Inf des patches (désactivable si données saines).",
+    )
+    parser.add_argument(
+        "--hdf5-cache-mb", type=int, default=32,
+        help="Cache de chunks HDF5 en Mio (défaut : 32).",
+    )
+    parser.add_argument(
+        "--scratch-dir", type=Path, default=None,
+        help="Dossier des tampons temporaires, si memmap nécessaire.",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Remplace les prédictions déjà présentes.",
+        help="Force le recalcul des prédictions existantes (sinon reprise automatique).",
     )
     return parser.parse_args()
 
@@ -933,8 +1143,14 @@ def parse_args() -> argparse.Namespace:
 def validate_args(args: argparse.Namespace) -> None:
     if not 0.0 <= args.overlap < 1.0:
         raise ValueError("--overlap doit être compris entre 0 inclus et 1 exclu.")
+    if args.sigma_scale <= 0:
+        raise ValueError("--sigma-scale doit être strictement positif.")
+    if args.blend_memory_mb < 0:
+        raise ValueError("--blend-memory-mb doit être positif ou nul.")
     if args.patch_batch_size <= 0:
         raise ValueError("--patch-batch-size doit être strictement positif.")
+    if args.hdf5_cache_mb < 0:
+        raise ValueError("--hdf5-cache-mb ne doit pas être négatif.")
     if args.in_channels is not None and args.in_channels <= 0:
         raise ValueError("--in-channels doit être strictement positif.")
     if args.num_classes is not None and args.num_classes <= 1:
@@ -946,12 +1162,44 @@ def main() -> None:
     validate_args(args)
 
     device = resolve_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = args.cudnn_benchmark
+        torch.set_float32_matmul_precision("high")
     amp_enabled = bool(args.amp and device.type == "cuda")
     amp_dtype = (
         torch.float16 if args.amp_dtype == "float16" else torch.bfloat16
     )
 
     input_files, input_root = collect_input_files(args.input)
+
+    # Recherche des sorties déjà calculées AVANT de charger le checkpoint ou
+    # de déclencher torch.compile. Un job totalement fini se termine vite.
+    model_name = args.checkpoint.parent.name
+    output_dir = args.output_dir
+    if model_name and output_dir.name != model_name:
+        output_dir = output_dir / model_name
+    pending_files: list[tuple[Path, Path]] = []
+    skipped = 0
+    for source_path in input_files:
+        output_path = (output_dir / source_path.relative_to(input_root)).with_suffix(".tif")
+        if prediction_is_complete(
+            output_path, save_confidence=args.save_confidence,
+            overwrite=args.overwrite,
+        ):
+            print(f"Ignoré (prédiction déjà terminée) : {output_path}")
+            skipped += 1
+        else:
+            pending_files.append((source_path, output_path))
+
+    print(f"Fichiers trouvés    : {len(input_files)}")
+    print(f"Déjà terminés       : {skipped}")
+    print(f"À calculer          : {len(pending_files)}")
+    print(f"Dossier de sortie   : {output_dir}")
+    if not pending_files:
+        print("Toutes les prédictions existent déjà : aucun calcul GPU nécessaire.")
+        return
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     loaded_model = load_model(
         checkpoint_path=args.checkpoint,
         device=device,
@@ -969,7 +1217,6 @@ def main() -> None:
     print(f"Taille des patches : {loaded_model.patch_size}")
     print(f"Nombre de classes  : {loaded_model.num_classes}")
     print(f"Valeurs de classes : {loaded_model.class_values}")
-    print(f"Fichiers à traiter : {len(input_files)}")
 
     try:
         warmup_time = warm_up_model(
@@ -1015,11 +1262,7 @@ def main() -> None:
     global_start = time.perf_counter()
     failures: list[tuple[Path, str]] = []
 
-    for source_path in input_files:
-        relative_path = source_path.relative_to(input_root)
-        output_path = args.output_dir / relative_path
-        output_path = output_path.with_suffix(".tif")
-
+    for source_path, output_path in pending_files:
         try:
             predict_file(
                 source_path=source_path,
@@ -1034,6 +1277,14 @@ def main() -> None:
                 save_confidence=args.save_confidence,
                 overwrite=args.overwrite,
                 checkpoint_path=args.checkpoint,
+                blend_mode=args.blend_mode,
+                sigma_scale=args.sigma_scale,
+                blend_memory_mb=args.blend_memory_mb,
+                prefetch=args.prefetch,
+                pin_memory=args.pin_memory,
+                check_finite=args.check_finite,
+                hdf5_cache_mb=args.hdf5_cache_mb,
+                scratch_dir=args.scratch_dir,
             )
         except Exception as error:
             failures.append((source_path, str(error)))

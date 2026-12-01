@@ -6,15 +6,19 @@ from typing import Sequence
 import h5py
 import numpy as np
 import torch
+from scipy.ndimage import affine_transform
+from scipy.spatial.transform import Rotation
 from monai.transforms import (
     Compose,
     EnsureTyped,
     NormalizeIntensityd,
-    RandAdjustContrastd,
-    RandAffined,
-    RandFlipd,
-    RandGaussianNoised,
     RandRotate90d,
+    MapTransform,
+    RandomizableTransform,
+    RandGaussianNoised,
+    RandGaussianSmoothd,
+    RandBiasFieldd,
+    RandAdjustContrastd,
     RandScaleIntensityd,
     RandShiftIntensityd,
 )
@@ -130,17 +134,22 @@ class HDF5SegmentationDataset(Dataset):
 
     ``samples_per_volume`` permet de tirer plusieurs patches différents dans
     chaque cerveau au cours d'une époque, sans dupliquer les fichiers.
+    Optionnellement, un zoom aléatoire H/W est appliqué VIRTUELLEMENT au
+    cerveau entier avant de choisir le crop (lecture seulement de la région
+    HDF5 nécessaire, interpolation synchronisée image et masque).
     """
 
     def __init__(
         self,
         images_dir: str,
         labels_dir: str,
-        patch_size: Sequence[int] = (64, 256, 256),
+        patch_size: Sequence[int] = (64, 768, 768),
         samples_per_volume: int = 1,
         random_crop: bool = True,
         grid_shape: Sequence[int] | None = None,
         transform=None,
+        random_zoom_prob: float = 0.0,
+        random_zoom_range: Sequence[float] = (0.95, 1.05),
     ):
         self.images_dir = Path(images_dir)
         self.labels_dir = Path(labels_dir)
@@ -153,6 +162,15 @@ class HDF5SegmentationDataset(Dataset):
             else tuple(int(size) for size in grid_shape)
         )
         self.transform = transform
+        self.random_zoom_prob = float(random_zoom_prob)
+        self.random_zoom_range = tuple(float(value) for value in random_zoom_range)
+
+        if not 0.0 <= self.random_zoom_prob <= 1.0:
+            raise ValueError("random_zoom_prob doit être compris entre 0 et 1.")
+        if (len(self.random_zoom_range) != 2
+                or self.random_zoom_range[0] <= 0
+                or self.random_zoom_range[0] > self.random_zoom_range[1]):
+            raise ValueError("random_zoom_range doit être (min > 0, max >= min).")
 
         if len(self.patch_size) != 3 or any(size <= 0 for size in self.patch_size):
             raise ValueError(
@@ -275,6 +293,79 @@ class HDF5SegmentationDataset(Dataset):
             for start, crop_size in zip(starts, self.patch_size)
         )
 
+    @staticmethod
+    def _read_zoomed_patch(
+        image_dataset: h5py.Dataset,
+        label_dataset: h5py.Dataset,
+        crop_slices: tuple[slice, slice, slice],
+        zoom_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zoom centré sur le VOLUME puis crop, sans charger le volume entier.
+
+        Le volume virtuellement zoomé garde les dimensions d'origine. Le crop
+        est choisi dans cet espace virtuel et les coordonnées sont remontées
+        dans le HDF5 source. Seule la boîte nécessaire, avec marge pour
+        interpolation, est lue. Zoom dans le plan H/W uniquement : D inchangé
+        pour ne pas déformer les volumes anatomiques anisotropes.
+
+        Image : ordre 1 (interpolation linéaire). Label : ordre 0 (nearest).
+        L'extérieur du volume est rempli avec 0, jamais avec un miroir.
+        mode='grid-constant' interpole correctement jusqu'au bord avec 0.
+        """
+        shape = tuple(int(value) for value in image_dataset.shape)
+        patch_shape = tuple(s.stop - s.start for s in crop_slices)
+        factors = (1.0, zoom_factor, zoom_factor)
+        read_slices: list[slice] = []
+        offsets: list[float] = []
+
+        for size, crop, factor in zip(shape, crop_slices, factors):
+            center = (size - 1) / 2.0
+            # Coordonnées dans l'image originale après zoom du volume complet.
+            src_first = (crop.start - center) / factor + center
+            src_last = ((crop.stop - 1) - center) / factor + center
+            # Marge d'un voxel, indispensable pour l'interpolation linéaire.
+            read_start = max(0, int(np.floor(src_first)) - 1)
+            read_stop = min(size, int(np.ceil(src_last)) + 2)
+            if read_start >= read_stop:
+                # Peut arriver avec un zoom de réduction extrême hors du volume.
+                return (
+                    torch.zeros(patch_shape, dtype=torch.float32),
+                    torch.zeros(patch_shape, dtype=torch.long),
+                )
+            read_slices.append(slice(read_start, read_stop))
+            offsets.append(src_first - read_start)
+
+        source_slices = tuple(read_slices)
+        matrix = np.diag([1.0, 1.0 / zoom_factor, 1.0 / zoom_factor])
+        # Deux lectures distinctes : pas de chargement du volume HDF5 complet.
+        image_roi = np.asarray(image_dataset[source_slices], dtype=np.float32)
+        image = affine_transform(
+            image_roi,
+            matrix=matrix,
+            offset=offsets,
+            output_shape=patch_shape,
+            order=1,
+            mode="grid-constant",
+            cval=0.0,
+            prefilter=False,
+            output=np.float32,
+        )
+        del image_roi
+
+        label_roi = np.asarray(label_dataset[source_slices])
+        label = affine_transform(
+            label_roi,
+            matrix=matrix,
+            offset=offsets,
+            output_shape=patch_shape,
+            order=0,
+            mode="grid-constant",
+            cval=0,
+            prefilter=False,
+            output=np.int64,
+        )
+        return torch.from_numpy(image), torch.from_numpy(label)
+
     def __getitem__(self, index: int) -> dict[str, object]:
         # Chaque volume apparaît ``samples_per_volume`` fois par époque.
         sample_index = index // self.samples_per_volume
@@ -313,14 +404,31 @@ class HDF5SegmentationDataset(Dataset):
                     f"{image_shape} dans {paths['image']}"
                 )
 
+            # Étape 1 : échantillonner le zoom AVANT de choisir le crop.
+            # Le zoom agit virtuellement sur le volume entier (même grille D,H,W).
+            # Jamais de zoom pendant la validation (grid_shape défini).
+            zoom_factor = 1.0
+            if (self.random_crop and self.grid_shape is None
+                    and self.random_zoom_prob > 0
+                    and torch.rand(()).item() < self.random_zoom_prob):
+                zoom_factor = float(
+                    torch.empty(()).uniform_(*self.random_zoom_range).item()
+                )
+
+            # Étape 2 : choisir le crop dans le volume virtuellement zoomé.
             crop_slices = self._choose_crop_slices(
                 volume_shape=image_shape,
                 patch_index=patch_index,
             )
 
-            # Important : seule la région demandée est lue depuis le disque.
-            image = torch.from_numpy(image_dataset[crop_slices]).float()
-            label = torch.from_numpy(label_dataset[crop_slices]).long()
+            # Étape 3 : lire uniquement la région utile dans le HDF5 source.
+            if zoom_factor == 1.0:
+                image = torch.from_numpy(image_dataset[crop_slices]).float()
+                label = torch.from_numpy(label_dataset[crop_slices]).long()
+            else:
+                image, label = self._read_zoomed_patch(
+                    image_dataset, label_dataset, crop_slices, zoom_factor
+                )
 
         # MONAI utilise le format channel-first :
         # (D, H, W) -> (C, D, H, W)
@@ -333,6 +441,7 @@ class HDF5SegmentationDataset(Dataset):
             "filename": paths["image"].name,
             "patch_index": patch_index,
             "crop_start": tuple(int(crop.start) for crop in crop_slices),
+            "zoom_factor": zoom_factor,
         }
 
         if self.transform is not None:
@@ -344,6 +453,131 @@ class HDF5SegmentationDataset(Dataset):
         return sample
 
 
+
+class RandFlipLRd(RandomizableTransform, MapTransform):
+    """Flip gauche-droite synchronisé, sans permutation d'indices de classes.
+
+    Les deux tenseurs (C, D, H, W) sont inversés sur W uniquement.
+    Les identifiants de labels restent inchangés (labels fusionnés).
+    """
+
+    def __init__(self, keys=("image", "label"), prob: float = 0.5):
+        RandomizableTransform.__init__(self, prob=prob)
+        MapTransform.__init__(self, keys=keys)
+        if set(self.keys) != {"image", "label"}:
+            raise ValueError("Les clés doivent être ('image', 'label').")
+
+    def __call__(self, data):
+        d = dict(data)
+        self.randomize(None)
+        if not self._do_transform:
+            return d
+
+        # Flip spatial identique pour image et label, sans changement de valeur.
+        for key in self.keys:
+            d[key] = torch.flip(d[key], dims=(-1,))
+        return d
+
+
+# Compatibilité avec test_data_augmentations.py qui importe l'ancien nom.
+# L'ancien nom ne permute plus les identifiants des classes.
+RandFlipLRSwapLabelsd = RandFlipLRd
+
+
+
+class RandRigidRotate3Dd(RandomizableTransform, MapTransform):
+    """Rotation 3D RIGIDE, sans RandAffined, sans zoom/cisaillement/miroir.
+
+    Applique une seule rotation orthogonale aux images et aux labels.
+    Les voxels hors du volume source deviennent exactement 0.
+    Par défaut, ordre 0 pour l'image ET les labels : aucune intensité
+    intermédiaire créée par l'interpolation (mais bords plus crénelés).
+
+    ``max_degrees_xyz`` donne l'amplitude des angles autour de X(W), Y(H),
+    Z(D), en degrés. Par défaut, seul Z pivote car D=64 est très petit
+    par rapport à H=W=768 : les rotations X/Y coupent le patch en profondeur.
+
+    ``spacing_zyx`` est l'espacement PHYSIQUE des voxels en (D,H,W),
+    dans une même unité. Indispensable pour une rotation physiquement
+    rigide autour de X/Y lorsque les voxels sont anisotropes.
+    Les valeurs (1,1,1) supposent des voxels isotropes ; à remplacer
+    par les vraies valeurs mesurées si on active les axes X/Y.
+    """
+
+    def __init__(
+        self,
+        keys=("image", "label"),
+        prob: float = 0.3,
+        max_degrees_xyz: tuple[float, float, float] = (0.0, 0.0, 2.5),
+        spacing_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0),
+        image_order: int = 0,
+    ):
+        RandomizableTransform.__init__(self, prob=prob)
+        MapTransform.__init__(self, keys=keys)
+        if set(self.keys) != {"image", "label"}:
+            raise ValueError("keys doit être ('image', 'label').")
+        if len(max_degrees_xyz) != 3 or any(x < 0 for x in max_degrees_xyz):
+            raise ValueError("max_degrees_xyz doit être un triplet >= 0.")
+        if len(spacing_zyx) != 3 or any(x <= 0 for x in spacing_zyx):
+            raise ValueError("spacing_zyx doit être un triplet > 0.")
+        if image_order not in (0, 1):
+            raise ValueError("image_order doit être 0 (nearest) ou 1 (linéaire).")
+        self.max_degrees_xyz = tuple(float(x) for x in max_degrees_xyz)
+        self.spacing_zyx = tuple(float(x) for x in spacing_zyx)
+        self.image_order = image_order
+        self.last_angles_xyz = (0.0, 0.0, 0.0)
+
+    def __call__(self, data):
+        d = dict(data)
+        self.randomize(None)
+        if not self._do_transform:
+            self.last_angles_xyz = (0.0, 0.0, 0.0)
+            return d
+
+        # Un seul tirage d'angles : exactement le même pour image + label.
+        angles = tuple(
+            float(self.R.uniform(-angle, angle)) if angle else 0.0
+            for angle in self.max_degrees_xyz
+        )
+        self.last_angles_xyz = angles
+        # scipy Rotation retourne la matrice en ordre physique X,Y,Z.
+        # Conversion vers l'ordre du tableau numpy : Z,Y,X = D,H,W.
+        rotation_zyx = Rotation.from_euler("xyz", angles, degrees=True).as_matrix()[::-1, ::-1]
+        # SciPy attend une matrice INVERSE : coordonnées sortie -> entrée.
+        # L'échelle du voxel est prise en compte pour conserver les distances
+        # dans l'espace physique (rotation, pas déformation).
+        spacing = np.asarray(self.spacing_zyx, dtype=np.float64)
+        matrix = (rotation_zyx.T * spacing[np.newaxis, :]) / spacing[:, np.newaxis]
+
+        for key in self.key_iterator(d):
+            tensor = d[key]
+            if not isinstance(tensor, torch.Tensor) or tensor.ndim != 4:
+                raise ValueError(f"{key} doit être un tenseur (C,D,H,W).")
+            if tensor.device.type != "cpu":
+                raise ValueError("Exécuter RandRigidRotate3Dd sur CPU dans le DataLoader.")
+            shape = tuple(int(v) for v in tensor.shape[-3:])
+            center = (np.asarray(shape, dtype=np.float64) - 1) / 2
+            offset = center - matrix @ center
+            src = tensor.detach().numpy()
+            order = self.image_order if key == "image" else 0
+            dtype = np.float32 if key == "image" else np.int64
+            result = np.empty(src.shape, dtype=dtype)
+            for channel in range(src.shape[0]):
+                affine_transform(
+                    src[channel],
+                    matrix=matrix,
+                    offset=offset,
+                    output_shape=shape,
+                    output=result[channel],
+                    order=order,
+                    mode="constant",
+                    cval=0.0,
+                    prefilter=False,
+                )
+            d[key] = torch.from_numpy(result).to(dtype=tensor.dtype)
+        return d
+
+
 # ---------------------------------------------------------------------------
 # Transformations d'entraînement
 # Le crop est déjà effectué directement pendant la lecture HDF5.
@@ -351,60 +585,94 @@ class HDF5SegmentationDataset(Dataset):
 
 train_transform = Compose(
     [
-        EnsureTyped(keys=["image", "label"]),
+        EnsureTyped(
+            keys=["image", "label"],
+            track_meta=False,
+        ),
 
-        # Normalisation calculée sur le patch courant.
+        # PREMIÈRE augmentation : flip gauche-droite sur image et masque.
+        # Les classes gauche/droite sont fusionnées : aucun échange d'indices.
+        RandFlipLRd(
+            keys=["image", "label"],
+            prob=0.5,
+        ),
+
         NormalizeIntensityd(
             keys=["image"],
             nonzero=False,
             channel_wise=True,
         ),
 
-        # Les transformations géométriques utilisent les mêmes paramètres
-        # pour l'image et le masque.
-        # Flip uniquement sur l'axe Z (D). Aucun flip sur X ou Y.
-        RandFlipd(
-            keys=["image", "label"],
-            prob=0.5,
-            spatial_axis=0,
+        # ---------------------------------
+        # Intensité / qualité d'acquisition
+        # ---------------------------------
+
+        RandGaussianNoised(
+            keys=["image"],
+            prob=0.15,
+            mean=0.0,
+            std=0.03,
         ),
+
+        RandGaussianSmoothd(
+            keys=["image"],
+            prob=0.15,
+            sigma_x=(0.3, 0.8),
+            sigma_y=(0.3, 0.8),
+            sigma_z=(0.1, 0.4),
+        ),
+
+        RandBiasFieldd(
+            keys=["image"],
+            prob=0.15,
+            degree=3,
+            coeff_range=(0.0, 0.15),
+        ),
+
+        RandAdjustContrastd(
+            keys=["image"],
+            prob=0.15,
+            gamma=(0.8, 1.2),
+        ),
+
+        RandScaleIntensityd(
+            keys=["image"],
+            factors=0.1,
+            prob=0.15,
+        ),
+
+        RandShiftIntensityd(
+            keys=["image"],
+            offsets=0.1,
+            prob=0.15,
+        ),
+
+        # La rotation exacte ne crée pas de valeurs interpolées.
+        # ---------------------------------
+        # Géométrie
+        # ---------------------------------
+
+        # Rotations exactes de 90°, 180° ou 270° autour de l'axe D / Z.
+        # spatial_axes=(1, 2) désigne le plan H/W (sans l'axe canal).
+        # Aucun échange d'identifiants de labels n'est nécessaire.
+        # Pour conserver la forme après 90°/270°, H et W doivent être égaux.
         RandRotate90d(
             keys=["image", "label"],
             prob=0.5,
             max_k=3,
             spatial_axes=(1, 2),
         ),
-        RandAffined(
+
+        # Rotation RIGIDE de ±2,5° autour de Z, aucune dilatation ou miroir.
+        # Toujours après le flip spatial synchronisé.
+        # Pour X/Y, renseigner les vrais spacing_zyx et augmenter les angles
+        # avec prudence (ex. 0.3°, 0.3°, 2.5° pour les patches peu profonds).
+        RandRigidRotate3Dd(
             keys=["image", "label"],
             prob=0.3,
-            rotate_range=(0.10, 0.10, 0.10),
-            scale_range=(0.10, 0.10, 0.10),
-            # Interpolation continue pour l'image et nearest pour les classes.
-            mode=("bilinear", "nearest"),
-            padding_mode="border",
-        ),
-
-        # Les transformations d'intensité ne concernent que l'image.
-        RandGaussianNoised(
-            keys=["image"],
-            prob=0.2,
-            mean=0.0,
-            std=0.05,
-        ),
-        RandAdjustContrastd(
-            keys=["image"],
-            prob=0.2,
-            gamma=(0.7, 1.5),
-        ),
-        RandScaleIntensityd(
-            keys=["image"],
-            factors=0.1,
-            prob=0.2,
-        ),
-        RandShiftIntensityd(
-            keys=["image"],
-            offsets=0.1,
-            prob=0.2,
+            max_degrees_xyz=(0.0, 0.0, 2.5),
+            spacing_zyx=(1.0, 1.0, 1.0),
+            image_order=0,  # Nearest = zéro nouvelle intensité interpolée.
         ),
     ]
 )
@@ -415,16 +683,17 @@ train_transform = Compose(
 # Le dataset effectue plusieurs crops fixes répartis dans chaque volume.
 # ---------------------------------------------------------------------------
 
-val_transform = Compose(
-    [
-        EnsureTyped(keys=["image", "label"]),
-        NormalizeIntensityd(
-            keys=["image"],
-            nonzero=False,
-            channel_wise=True,
-        ),
-    ]
-)
+val_transform = Compose([
+    EnsureTyped(
+        keys=["image", "label"],
+        track_meta=False,
+    ),
+    NormalizeIntensityd(
+        keys=["image"],
+        nonzero=False,
+        channel_wise=True,
+    ),
+])
 
 
 def create_dataloaders(
@@ -432,18 +701,24 @@ def create_dataloaders(
     train_labels_dir: str,
     val_images_dir: str,
     val_labels_dir: str,
-    patch_size: Sequence[int] = (64, 256, 256),
+    patch_size: Sequence[int] = (64, 512, 512),
     train_patches_per_volume: int = 8,
     val_grid_shape: Sequence[int] = (3, 4, 4),
     batch_size: int = 1,
     num_workers: int = 4,
     pin_memory: bool = True,
+    persistent_workers: bool = True,
+    prefetch_factor: int = 2,
+    drop_last: bool = True,
+    train_zoom_prob: float = 0.5,
+    train_zoom_range: Sequence[float] = (0.95, 1.05),
 ) -> tuple[DataLoader, DataLoader]:
     """
     Crée les DataLoader utilisés par train.py.
 
-    En entraînement, chaque accès produit un crop aléatoire synchronisé de
-    l'image et du masque. En validation, une grille fixe de crops couvre des
+    En entraînement, chaque accès peut d'abord simuler un petit zoom du volume
+    complet, puis produit un crop aléatoire synchronisé de l'image et du masque.
+    En validation, une grille fixe de crops couvre des
     régions différentes tout en restant identique à chaque époque.
     """
 
@@ -455,6 +730,8 @@ def create_dataloaders(
         random_crop=True,
         grid_shape=None,
         transform=train_transform,
+        random_zoom_prob=train_zoom_prob,
+        random_zoom_range=train_zoom_range,
     )
 
     val_dataset = HDF5SegmentationDataset(
@@ -465,23 +742,23 @@ def create_dataloaders(
         random_crop=False,
         grid_shape=val_grid_shape,
         transform=val_transform,
+        random_zoom_prob=0.0,  # Validation strictement déterministe.
     )
 
     common_loader_options = {
         "batch_size": batch_size,
         "num_workers": num_workers,
         "pin_memory": pin_memory,
-        "persistent_workers": num_workers > 0,
+        "persistent_workers": persistent_workers and num_workers > 0,
     }
 
-    # prefetch_factor n'est accepté que lorsque num_workers > 0.
     if num_workers > 0:
-        common_loader_options["prefetch_factor"] = 2
+        common_loader_options["prefetch_factor"] = prefetch_factor
 
     train_loader = DataLoader(
         train_dataset,
         shuffle=True,
-        drop_last=False,
+        drop_last=drop_last,
         **common_loader_options,
     )
 
